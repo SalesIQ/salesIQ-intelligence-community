@@ -1,0 +1,9 @@
+# Default reviewer for all changes.
+* @JulesPochon
+
+# Critical paths — never bypass review.
+/prisma/schema.prisma   @JulesPochon
+/src/lib/encryption.ts  @JulesPochon
+/src/lib/auth.ts        @JulesPochon
+/.github/workflows/     @JulesPochon
+/LICENSE                @JulesPochon

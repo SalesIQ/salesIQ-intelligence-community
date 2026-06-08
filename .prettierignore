@@ -1,0 +1,24 @@
+# Build artifacts
+.next/
+out/
+build/
+coverage/
+dist/
+
+# Dependencies
+node_modules/
+
+# Generated code
+src/generated/
+
+# Lockfiles (let npm/yarn manage these)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Env
+.env*
+!.env.example
+
+# Vendor / external
+LICENSE

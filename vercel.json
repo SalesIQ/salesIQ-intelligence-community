@@ -1,0 +1,9 @@
+{
+  "regions": ["fra1"],
+  "crons": [
+    {
+      "path": "/api/signals/run",
+      "schedule": "0 6 * * *"
+    }
+  ]
+}

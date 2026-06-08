@@ -1,0 +1,13 @@
+# Funding options for SalesIQ. Configure once and remove unused providers.
+# Documentation: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository
+
+# Uncomment and fill in the providers you actually use. Leaving everything
+# commented means GitHub will not display a "Sponsor" button on the repo page.
+
+# github: [SalesIQ]                       # GitHub Sponsors usernames
+# patreon: salesiq                         # Patreon username
+# open_collective: salesiq                 # Open Collective slug
+# ko_fi: salesiq                           # Ko-fi username
+# tidelift: npm/salesiq                    # Tidelift platform/package
+custom:
+  - https://salesiq.ch

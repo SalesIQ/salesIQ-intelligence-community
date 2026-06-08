@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ContractNotice xmlns="urn:oasis:names:specification:ubl:schema:xsd:ContractNotice-2"
+                xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+                xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+                xmlns:efac="http://data.europa.eu/p27/eforms-ubl-extension-aggregate-components/1"
+                xmlns:efbc="http://data.europa.eu/p27/eforms-ubl-extension-basic-components/1">
+  <cbc:ID schemeName="notice-id">11111111-2222-3333-4444-555555555555</cbc:ID>
+  <cbc:IssueDate>2026-05-20+02:00</cbc:IssueDate>
+
+  <cac:ProcurementProject>
+    <cbc:Name languageID="FRA">Fourniture et maintenance d'une plateforme de gestion électronique de documents</cbc:Name>
+    <cbc:Description languageID="FRA">Mise en place d'une solution GED pour les services administratifs de la commune, incluant la formation des agents et la maintenance corrective sur 4 ans.</cbc:Description>
+    <cac:MainCommodityClassification>
+      <cbc:ItemClassificationCode listName="cpv">72212610</cbc:ItemClassificationCode>
+    </cac:MainCommodityClassification>
+    <cac:AdditionalCommodityClassification>
+      <cbc:ItemClassificationCode listName="cpv">48000000</cbc:ItemClassificationCode>
+    </cac:AdditionalCommodityClassification>
+    <cac:RealizedLocation>
+      <cac:Address>
+        <cbc:CountrySubentityCode listName="nuts">FRH04</cbc:CountrySubentityCode>
+        <cac:Country>
+          <cbc:IdentificationCode listName="country">FR</cbc:IdentificationCode>
+        </cac:Country>
+      </cac:Address>
+    </cac:RealizedLocation>
+    <cac:RequestedTenderTotal>
+      <cbc:EstimatedOverallContractAmount currencyID="EUR">125000.00</cbc:EstimatedOverallContractAmount>
+    </cac:RequestedTenderTotal>
+  </cac:ProcurementProject>
+
+  <cac:TenderingProcess>
+    <cac:TenderSubmissionDeadlinePeriod>
+      <cbc:EndDate>2026-06-15+02:00</cbc:EndDate>
+    </cac:TenderSubmissionDeadlinePeriod>
+  </cac:TenderingProcess>
+
+  <ext:UBLExtensions xmlns:ext="urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2">
+    <ext:UBLExtension>
+      <ext:ExtensionContent>
+        <efac:Organizations>
+          <efac:Organization>
+            <cbc:ID schemeName="organization">ORG-0001</cbc:ID>
+            <cac:PartyName>
+              <cbc:Name>Commune de Saint-Exemple-sur-Loire</cbc:Name>
+            </cac:PartyName>
+            <cac:PostalAddress>
+              <cbc:StreetName>1 place de la Mairie</cbc:StreetName>
+              <cbc:CityName>Saint-Exemple-sur-Loire</cbc:CityName>
+              <cbc:PostalZone>49000</cbc:PostalZone>
+              <cac:Country>
+                <cbc:IdentificationCode listName="country">FR</cbc:IdentificationCode>
+              </cac:Country>
+            </cac:PostalAddress>
+            <cbc:Telephone>+33 2 41 12 34 56</cbc:Telephone>
+            <cbc:ElectronicMail>marches.publics@saint-exemple-loire.fr</cbc:ElectronicMail>
+          </efac:Organization>
+        </efac:Organizations>
+      </ext:ExtensionContent>
+    </ext:UBLExtension>
+  </ext:UBLExtensions>
+</ContractNotice>

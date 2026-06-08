@@ -1,0 +1,1245 @@
+// =============================================================================
+// SalesIQ database schema (Prisma 7 + PostgreSQL)
+//
+// Models grouped by theme:
+//
+//   Workspace boundary       Workspace, User, WorkspaceProfile, OAuthConnection,
+//                            Product, Invitation
+//   Leads & contacts         Lead, Contact, Signal, LeadAction, SearchHistory,
+//                            GlobalCompany
+//   Outreach (cadences)      Cadence, CadenceStep, CadenceContact,
+//                            CadenceExecution, Message
+//   Pipeline / CRM           PipelineStage, Deal, DealAction, PipelineConfig,
+//                            PipelineRun
+//   Signal detection         SignalRule, DetectedSignal, CompanySignalScore,
+//                            SignalRouting, SignalFeedSource
+//   Enrichment               EnrichmentJob, EnrichmentJobLead
+//   Calls                    CallSession
+//   Public procurement       PublicTender
+//   System                   Notification, ImportJob
+//
+// Every model is workspace-scoped via `workspace_id`. See src/lib/auth.ts
+// for the runtime boundary and ARCHITECTURE.md for the multi-tenancy model.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum LeadSource {
+  CRM
+  DISCOVERY
+  PIPELINE
+  GOOGLE_MAPS
+  CONTACT_SYNC
+}
+
+model Workspace {
+  id         String   @id @default(cuid())
+  name       String
+  plan       String   @default("starter")
+  max_users  Int      @default(1)
+  is_active  Boolean  @default(true)
+  // ISO 639-1 locale code: "en" | "fr" — drives Claude prompt selection and
+  // default UI locale. Existing workspaces stay on "fr" for backwards-compat;
+  // newly created workspaces inherit from the user's browser locale (set in
+  // the signup handler).
+  locale     String   @default("fr")
+  // Card-less trial (Cloud edition). Null = no trial (legacy workspace or paid
+  // plan). Set at self-signup by startTrial(). The trial ends when this date
+  // passes OR the trial AI credits are exhausted.
+  trial_ends_at DateTime?
+  created_at DateTime @default(now())
+  updated_at DateTime @default(now()) @updatedAt
+
+  leads       Lead[]
+  users       User[]
+  cadences    Cadence[]
+  contacts    Contact[]
+  invitations Invitation[]
+
+  // Signal Detection
+  signalRules         SignalRule[]
+  detectedSignals     DetectedSignal[]
+  companySignalScores CompanySignalScore[]
+  signalRoutings      SignalRouting[]
+
+  // Import Jobs
+  importJobs ImportJob[]
+
+  // API cost metering
+  apiUsageEvents ApiUsageEvent[]
+
+  // Billing & credits (Cloud edition)
+  credits      WorkspaceCredits?
+  creditLedger CreditLedger[]
+  subscription WorkspaceSubscription?
+
+  @@map("workspaces")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  workspace_id String
+  email        String   @unique
+  full_name    String?
+  role         String   @default("sender") // admin | sender | viewer
+  signature    String?
+  is_active    Boolean  @default(true)
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+
+  workspace    Workspace         @relation(fields: [workspace_id], references: [id])
+  connections  OAuthConnection[]
+  ownedLeads   Lead[]            @relation("OwnedLeads")
+
+  @@map("users")
+}
+
+model Lead {
+  id             String    @id @default(cuid())
+  workspace_id   String
+  company_name   String
+  domain         String?
+  phone          String?
+  email          String?
+  address        String?
+  industry       String?
+  employee_count Int?
+  country        String?
+  status         String    @default("discovered")
+  source         LeadSource @default(DISCOVERY)
+  icp_score      Int?
+  timing_score   Int?
+  ai_summary     String?
+  ai_reason      String?
+  target_persona String?   // suggested job title to target (from brainstorm)
+  email_pattern  String?   // detected email pattern e.g. "{first}.{last}" + domain stored in lead.domain
+  is_analyzed    Boolean   @default(false)  // true only after full generate-summary analysis
+  last_scored_at DateTime?
+  created_at     DateTime  @default(now())
+  updated_at     DateTime  @updatedAt
+
+  // Owner — the user responsible for this company
+  owner_id           String?
+  owner              User?    @relation("OwnedLeads", fields: [owner_id], references: [id], onDelete: SetNull)
+
+  // CRM status
+  crm_status         String?  @default("new")
+  // new | contacted | in_discussion | won | lost
+  crm_status_note    String?
+  crm_status_date    DateTime?
+
+  // Enriched data
+  funding_total      String?
+  founded_year       String?
+  linkedin_company      String?
+  linkedin_company_id   String?
+
+  // Flags for on-demand generation
+  has_ai_summary     Boolean  @default(false)
+  has_signals        Boolean  @default(false)
+  has_contacts       Boolean  @default(false)
+  has_icp_score      Boolean  @default(false)
+
+  // Primary contact for this company
+  primary_contact_id String?
+
+  similarity_score   Int?
+  next_follow_up_at  DateTime?
+  follow_up_count    Int       @default(0)
+  follow_up_urgency  String?
+  suggested_approach String?
+
+  // Link to the shared GlobalCompany record.
+  // Nullable during migration — backfilled by the /api/global-companies/backfill-from-leads script.
+  // Once populated, firmographic fields (name, domain, industry, country, employee_count, etc.)
+  // should be read from the joined global_company for consistency across workspaces.
+  global_company_id  String?
+  global_company     GlobalCompany? @relation(fields: [global_company_id], references: [id], onDelete: SetNull)
+
+  workspace       Workspace    @relation(fields: [workspace_id], references: [id])
+  primary_contact Contact?     @relation("PrimaryContact", fields: [primary_contact_id], references: [id], onDelete: SetNull)
+  signals         Signal[]
+  actions         LeadAction[]
+  contacts        Contact[]
+  deals           Deal[]
+  messages        Message[]
+  call_sessions   CallSession[]
+
+  @@index([workspace_id])
+  @@index([workspace_id, source])
+  @@index([workspace_id, crm_status])
+  @@index([workspace_id, status])
+  @@index([domain])
+  @@index([company_name])
+  @@index([global_company_id])
+  @@index([owner_id])
+  @@map("leads")
+}
+
+enum SignalType {
+  FUNDRAISING
+  HIRING
+  EXPANSION
+  NEWS
+}
+
+model Signal {
+  id          String     @id @default(cuid())
+  lead_id     String
+  type        SignalType
+  title       String
+  description String?
+  source_url  String?
+  detected_at DateTime   @default(now())
+  raw_data    Json?
+
+  lead Lead @relation(fields: [lead_id], references: [id], onDelete: Cascade)
+
+  @@index([lead_id])
+  @@index([title])
+  @@map("signals")
+}
+
+model LeadAction {
+  id          String   @id @default(cuid())
+  lead_id     String
+  contact_id  String?
+  user_id     String?   // who performed the action (null for system/cron actions)
+  type        String
+  // EMAIL_SENT | EMAIL_RECEIVED | EMAIL_OPENED | EMAIL_REPLIED |
+  // LINKEDIN_INVITE_SENT | LINKEDIN_MESSAGE_SENT | LINKEDIN_REPLY_RECEIVED |
+  // LINKEDIN_CONNECTED | CALL_MADE | NOTE_ADDED |
+  // STATUS_CHANGED | GENERATED_MESSAGE | CONTACT_ENRICHED | ANALYZED
+  title       String   @default("")
+  description String?
+  metadata    Json?
+  created_at  DateTime @default(now())
+
+  lead Lead @relation(fields: [lead_id], references: [id], onDelete: Cascade)
+
+  @@index([lead_id])
+  @@index([type])
+  @@map("lead_actions")
+}
+
+/// One Deep Search run: user prompt, intermediate iterations, final result.
+/// Stored so the user can review past searches and so the worker can persist
+/// progress across Inngest step replays.
+model SearchHistory {
+  id            String   @id @default(cuid())
+  workspace_id  String
+  query         String
+  type          String   @default("web")  // web | brainstorm
+  results_count Int      @default(0)
+  result_data   Json?    // brainstorm: { categories: [...] }
+  created_at    DateTime @default(now())
+
+  @@index([workspace_id])
+  @@index([workspace_id, type, created_at(sort: Desc)])
+  @@map("search_history")
+}
+
+/// Audit log for a Discovery pipeline run — what prompt, what model, how
+/// many leads found, how much it cost. Used for cost accounting and replay.
+model PipelineRun {
+  id               String   @id @default(cuid())
+  workspace_id     String
+  started_at       DateTime @default(now())
+  finished_at      DateTime?
+  status           String   @default("running")  // running | success | error
+  leads_created    Int      @default(0)
+  leads_updated    Int      @default(0)
+  signals_created  Int      @default(0)
+  jobs_processed   Int      @default(0)
+  error_message    String?
+
+  @@index([workspace_id])
+  @@map("pipeline_runs")
+}
+
+model Message {
+  id                 String    @id @default(cuid())
+  workspace_id       String
+  user_id            String?   // owner of this message — for per-user email isolation
+  lead_id            String?
+  contact_id         String?
+  channel            String    // email | linkedin_message | linkedin_invite
+  direction          String    // sent | received
+  subject            String?
+  body               String    @default("")
+  body_preview       String?   // short preview for listing (GDPR: avoid storing full body)
+  graph_message_id   String?   // Microsoft Graph or Gmail message ID for on-demand fetch
+  // Email provider that produced this row: 'microsoft' | 'google' | null (legacy).
+  // The inbox lists only messages whose provider matches the user's currently
+  // active OAuthConnection — so disconnecting Outlook hides its emails even
+  // though they remain in the database.
+  provider           String?
+  from_email         String?
+  from_name          String?
+  to_email           String?
+  unipile_message_id String?
+  unipile_chat_id    String?
+  created_at         DateTime  @default(now())
+
+  lead    Lead?    @relation(fields: [lead_id], references: [id], onDelete: SetNull)
+  contact Contact? @relation(fields: [contact_id], references: [id], onDelete: SetNull)
+
+  @@index([workspace_id])
+  @@index([workspace_id, direction, created_at(sort: Desc)])
+  @@index([user_id, direction, created_at(sort: Desc)])
+  @@index([lead_id])
+  @@index([contact_id])
+  @@map("messages")
+}
+
+model Contact {
+  id                   String   @id @default(cuid())
+  lead_id              String
+  workspace_id         String
+  first_name           String?
+  last_name            String?
+  full_name            String?
+  job_title            String?
+  job_level            String?
+  department           String?
+  email                String?   // email generique entreprise (info@, contact@)
+  direct_email         String?   // email nominatif direct (prenom.nom@)
+  phone                String?   // telephone entreprise (standard)
+  personal_phone       String?   // telephone direct du contact
+  linkedin_url         String?
+  country              String?
+  city                 String?
+  company_name         String?
+  enriched_at          DateTime @default(now())
+
+  linkedin_search_status String? @default("pending")
+  // pending | searching | found | not_found
+
+  lead               Lead               @relation(fields: [lead_id], references: [id], onDelete: Cascade)
+  workspace          Workspace          @relation(fields: [workspace_id], references: [id])
+  primary_for_leads  Lead[]             @relation("PrimaryContact")
+  cadence_contacts   CadenceContact[]
+  cadence_steps      CadenceStep[]
+  cadence_executions CadenceExecution[]
+  messages           Message[]
+  call_sessions      CallSession[]
+
+  @@index([workspace_id])
+  @@index([lead_id])
+  @@index([email])
+  @@index([linkedin_url])
+  @@map("contacts")
+}
+
+model Cadence {
+  id             String   @id @default(cuid())
+  workspace_id   String
+  created_by     String?  // user_id of the creator — determines which OAuth connections to use for sending
+  name           String
+  type           String   // email_only | linkedin_only | mix
+  mode           String   @default("auto")
+  // auto = based on signals/data | custom = user guidelines
+  guidelines     String?  // user-provided guidelines (if mode=custom)
+  status             String   @default("draft")
+  // draft | generating | ready | active | paused | completed
+  excluded_contacts  Json?    // contacts excluded with reasons
+  started_at         DateTime? // when cadence was launched
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  workspace  Workspace        @relation(fields: [workspace_id], references: [id])
+  steps      CadenceStep[]
+  contacts   CadenceContact[]
+  executions CadenceExecution[]
+
+  @@index([workspace_id])
+  @@index([workspace_id, status])
+  @@map("cadences")
+}
+
+model CadenceStep {
+  id          String  @id @default(cuid())
+  cadence_id  String
+  contact_id  String? // null for manual/template steps, set for per-contact generated steps
+  step_number Int
+  channel     String  // email | linkedin_invite | linkedin_message
+  delay_days  Int     @default(0) // days after previous step
+  subject     String? // email subject (null for LinkedIn)
+  message     String  // message body
+  edited      Boolean @default(false) // user has manually edited
+
+  cadence    Cadence            @relation(fields: [cadence_id], references: [id], onDelete: Cascade)
+  contact    Contact?           @relation(fields: [contact_id], references: [id], onDelete: SetNull)
+  executions CadenceExecution[]
+
+  @@map("cadence_steps")
+}
+
+/// Junction between a Cadence and a Contact. Carries per-contact progress
+/// state. Cleanly identifies which contacts are still being worked
+/// (pending / in_progress) versus completed or manually skipped.
+model CadenceContact {
+  id         String  @id @default(cuid())
+  cadence_id String
+  contact_id String
+  lead_id    String
+  status     String  @default("pending")
+  // pending | in_progress | completed | skipped
+
+  cadence Cadence @relation(fields: [cadence_id], references: [id], onDelete: Cascade)
+  contact Contact @relation(fields: [contact_id], references: [id], onDelete: Cascade)
+
+  @@unique([cadence_id, contact_id])
+  @@map("cadence_contacts")
+}
+
+/// One scheduled send attempt for (cadence, contact, step). State machine:
+/// scheduled -> sending -> sent | failed | replied | skipped.
+/// `sending_lease_until` is the stale-lock recovery signal — see
+/// postSendCleanup() in cadence-send-utils.ts.
+model CadenceExecution {
+  id                 String    @id @default(cuid())
+  cadence_id         String
+  contact_id         String
+  step_id            String
+  status             String    @default("scheduled")
+  // scheduled | sent | failed | replied | skipped
+  scheduled_at       DateTime
+  sent_at            DateTime?
+  replied_at         DateTime?
+  error              String?
+  unipile_message_id String?
+  unipile_chat_id    String?
+  // Set when status flips to 'sending'. Cleanup unlocks rows whose lease
+  // expired — this is the correct "stale-lock" signal, not scheduled_at
+  // (which is the original send time, unrelated to when the lock was taken).
+  sending_lease_until DateTime?
+
+  cadence Cadence     @relation(fields: [cadence_id], references: [id], onDelete: Cascade)
+  contact Contact     @relation(fields: [contact_id], references: [id], onDelete: Cascade)
+  step    CadenceStep @relation(fields: [step_id], references: [id], onDelete: Cascade)
+
+  @@unique([cadence_id, contact_id, step_id])
+  @@index([cadence_id, status])
+  @@index([contact_id])
+  @@index([status, scheduled_at])
+  @@index([unipile_chat_id])
+  @@map("cadence_executions")
+}
+
+model PipelineStage {
+  id          String   @id @default(cuid())
+  workspace_id String
+  name        String
+  order       Int
+  color       String   @default("#6366f1")
+  probability Int      @default(0)
+  created_at  DateTime @default(now())
+  deals       Deal[]
+
+  @@index([workspace_id])
+  @@map("pipeline_stages")
+}
+
+model Deal {
+  id          String    @id @default(cuid())
+  workspace_id String
+  name        String
+  stage_id    String
+  lead_id     String?
+  amount      Float?
+  currency    String    @default("CHF")
+  close_date  DateTime?
+  owner       String?
+  priority    String?
+  notes       String?
+
+  // Next action tracking
+  next_action      String?   // "Send proposal", "Follow-up call", etc.
+  next_action_date DateTime? // when it's due
+  blocking_status  String?   // null | "awaiting_client" | "action_needed"
+
+  // Deal source
+  deal_source      String?   // linkedin_outbound | referral | inbound | cold_email | other
+
+  // Stage tracking
+  stage_entered_at DateTime  @default(now()) // when deal entered current stage
+
+  created_at  DateTime  @default(now())
+  updated_at  DateTime  @updatedAt
+
+  stage   PipelineStage @relation(fields: [stage_id], references: [id])
+  lead    Lead?         @relation(fields: [lead_id], references: [id], onDelete: SetNull)
+  actions DealAction[]
+
+  @@index([workspace_id])
+  @@index([lead_id])
+  // Race-proof auto-create: a lead can have at most one deal at any time.
+  // Two concurrent webhook callers both racing autoCreateDeal will see one
+  // create succeed and the other raise P2002 (unique violation), which is
+  // caught and treated as "already created".
+  @@unique([workspace_id, lead_id], map: "deals_workspace_lead_unique")
+  @@map("deals")
+}
+
+model DealAction {
+  id          String   @id @default(cuid())
+  deal_id     String
+  type        String
+  title       String
+  description String?
+  created_at  DateTime @default(now())
+
+  deal Deal @relation(fields: [deal_id], references: [id], onDelete: Cascade)
+
+  @@index([deal_id])
+  @@map("deal_actions")
+}
+
+model PipelineConfig {
+  id           String   @id @default(cuid())
+  workspace_id String   @unique
+  signal_types String[]
+  job_titles   String[]
+  locations    String[]
+  sectors      String[]
+  max_results  Int      @default(10)
+  updated_at   DateTime @updatedAt
+
+  @@map("pipeline_configs")
+}
+
+/// Per-workspace sender context fed into Claude prompts: company name,
+/// description, value prop, tone, words to avoid. Drives the personality
+/// of generated outreach messages.
+model WorkspaceProfile {
+  id               String    @id @default(cuid())
+  workspace_id     String    @unique
+  company_name     String?
+  website          String?
+  description      String?
+  value_prop       String?
+  target_icp       String?
+  tone             String?   @default("direct")
+  default_language String?   @default("FR")
+  signature        String?
+  avoid_words      String?
+  call_coaching_brief String?  // Pre-generated summary for call coaching AI
+  prospect_signals    String?  // JSON: signals config generated from website analysis
+  created_at       DateTime  @default(now())
+  updated_at       DateTime  @updatedAt
+  products         Product[]
+
+  @@map("workspace_profiles")
+}
+
+model Product {
+  id              String           @id @default(cuid())
+  workspace_id    String
+  profile_id      String
+  type            String           @default("product") // product | service
+  name            String
+  description     String?
+  target_audience String?
+  key_benefits    String?
+  use_cases       String?
+  is_active       Boolean          @default(true)
+  created_at      DateTime         @default(now())
+  updated_at      DateTime         @updatedAt
+  profile         WorkspaceProfile @relation(fields: [profile_id], references: [id])
+
+  @@map("products")
+}
+
+/// Encrypted OAuth tokens for third-party providers (Google, Microsoft,
+/// LinkedIn via Unipile). Tokens are AES-256-GCM encrypted at rest via
+/// src/lib/encryption.ts before storage.
+model OAuthConnection {
+  id            String    @id @default(cuid())
+  workspace_id  String
+  user_id       String?
+  provider      String    // microsoft | google | linkedin_unipile
+  access_token  String    // encrypted
+  refresh_token String?   // encrypted
+  expires_at    DateTime?
+  email         String?
+  account_id    String?   // Unipile account ID for LinkedIn
+  premium_features String[]  @default([]) // e.g. ["sales_navigator", "premium", "recruiter"]
+  graph_subscription_id String?  // Microsoft Graph webhook subscription ID
+  is_active     Boolean   @default(true)
+  // LinkedIn anti-ban circuit breaker. When Unipile reports a restriction
+  // (429 / 403 / "restricted"), cooldown_until is set into the future and
+  // the cadence engine skips this account's LinkedIn sends until it passes.
+  // consecutive_failures drives escalating backoff (2h → 6h → 24h).
+  cooldown_until        DateTime?
+  consecutive_failures  Int       @default(0)
+  restriction_reason    String?
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+
+  user User? @relation(fields: [user_id], references: [id])
+
+  @@unique([user_id, provider])
+  @@index([workspace_id])
+  @@index([user_id, is_active])
+  @@map("oauth_connections")
+}
+
+/// Async batch enrichment task: takes a set of leads and runs Dropcontact /
+/// Lusha / website scraping against them via the Inngest worker.
+/// EnrichmentJobLead is the per-lead progress row.
+model EnrichmentJob {
+  id             String    @id @default(cuid())
+  workspace_id   String
+  status         String    @default("pending") // pending | processing | completed | cancelled | failed | paused
+  total_leads    Int
+  processed      Int       @default(0)
+  succeeded      Int       @default(0)
+  failed         Int       @default(0)
+  skipped        Int       @default(0)
+  error_message  String?
+  created_by     String?
+  created_at     DateTime  @default(now())
+  updated_at     DateTime  @updatedAt
+  started_at     DateTime?
+  completed_at   DateTime?
+
+  leads EnrichmentJobLead[]
+
+  @@index([workspace_id, status])
+  @@index([status])
+  @@map("enrichment_jobs")
+}
+
+model EnrichmentJobLead {
+  id           String    @id @default(cuid())
+  job_id       String
+  lead_id      String
+  lead_name    String?
+  status       String    @default("pending") // pending | enriching | analyzing | completed | failed | skipped
+  error        String?
+  started_at   DateTime?
+  completed_at DateTime?
+
+  job EnrichmentJob @relation(fields: [job_id], references: [id], onDelete: Cascade)
+
+  @@unique([job_id, lead_id])
+  @@index([job_id, status])
+  @@map("enrichment_job_leads")
+}
+
+/// One live call recording with transcript, AI-generated summary, and
+/// optional coaching feedback. Powered by AssemblyAI for transcription
+/// and Anthropic for summarization.
+model CallSession {
+  id             String   @id @default(cuid())
+  workspace_id   String
+  user_id        String
+  contact_id     String?
+  lead_id        String?
+  status         String   @default("active") // active, completed, cancelled
+  duration_s     Int?
+  transcript     Json?    // [{speaker: 0|1, text: string, timestamp: number}]
+  suggestions    Json?    // [{timestamp: number, suggestion: string, framework: string}]
+  summary        String?  // AI-generated post-call summary
+  booking_result String?  // booked, not_interested, callback, no_answer
+  notes          String?
+  started_at     DateTime @default(now())
+  ended_at       DateTime?
+  created_at     DateTime @default(now())
+
+  lead    Lead?    @relation(fields: [lead_id], references: [id], onDelete: SetNull)
+  contact Contact? @relation(fields: [contact_id], references: [id], onDelete: SetNull)
+
+  @@index([workspace_id])
+  @@map("call_sessions")
+}
+
+model Notification {
+  id           String    @id @default(cuid())
+  workspace_id String
+  type         String    // reply_received | enrichment_done | deal_created | cadence_completed
+  title        String
+  message      String?
+  href         String?   // link to navigate to
+  is_read      Boolean   @default(false)
+  created_at   DateTime  @default(now())
+
+  @@index([workspace_id, is_read])
+  @@index([workspace_id, created_at])
+  @@map("notifications")
+}
+
+model Invitation {
+  id           String    @id @default(cuid())
+  workspace_id String
+  email        String
+  role         String    @default("member")
+  token        String    @unique
+  expires_at   DateTime
+  accepted_at  DateTime?
+  created_at   DateTime  @default(now())
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@map("invitations")
+}
+
+// ============================================
+// BASE COMMUNAUTAIRE — Répertoire global d'entreprises
+// Partagé entre tous les workspaces
+//
+// Post-migration SQL (run manually in Supabase SQL editor):
+//   CREATE EXTENSION IF NOT EXISTS pg_trgm;
+//   CREATE INDEX idx_global_companies_name_trgm
+//     ON "global_companies" USING GIN (name gin_trgm_ops);
+//   CREATE INDEX idx_global_companies_legal_name_trgm
+//     ON "global_companies" USING GIN (legal_name gin_trgm_ops);
+//   CREATE INDEX idx_global_companies_domain_trgm
+//     ON "global_companies" USING GIN (domain gin_trgm_ops);
+// Required for fuzzy company matching and the /api/global-companies search
+// to stay performant once the base grows past ~1M rows.
+// ============================================
+
+/// Cross-workspace company knowledge graph. Reused across workspaces so
+/// the platform doesn't re-enrich the same company N times. Each Lead
+/// rows links to a GlobalCompany via lead_id -> global_company_id.
+model GlobalCompany {
+  id                String              @id @default(cuid())
+
+  // IDENTITÉ
+  name              String
+  legalName         String?
+  domain            String?             @unique
+
+  // LOCALISATION
+  country           String
+  region            String?
+  city              String?
+  address           String?
+  postalCode        String?
+
+  // CLASSIFICATION
+  legalForm         String?
+  industry          String?
+  industryCode      String?
+  description       String?
+
+  // TAILLE
+  employeeRange     String?
+  employeeCount     Int?
+  revenueRange      String?
+
+  // IDENTIFIANTS OFFICIELS
+  siren             String?             @unique
+  siret             String?
+  zefixUid          String?             @unique
+  zefixEhraId       String?
+  vatNumber         String?
+
+  // WEB & SOCIAL
+  websiteUrl        String?
+  linkedinUrl       String?
+  linkedinCompanyId String?          // Unipile internal company ID (for people search)
+  logoUrl           String?
+  phone             String?
+
+  // DATES
+  foundedYear       Int?
+  status            GlobalCompanyStatus @default(ACTIVE)
+
+  // MÉTADONNÉES PLATEFORME
+  source            GlobalCompanySource // legacy: source of initial creation
+  dataQuality       Float               @default(0)
+  lastEnrichedAt    DateTime?
+  lastVerifiedAt    DateTime?
+
+  // Per-field source tracking — enables smart merge logic.
+  // Shape: { fieldName: { source: GlobalCompanySource, confidence: number, updatedAt: ISO string } }
+  // Fields that aren't in this map are treated as having confidence 0.
+  fieldSources      Json                @default("{}")
+
+  // Reverse relation to leads that point to this company
+  leads             Lead[]
+
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@index([country, industry])
+  @@index([country, region])
+  @@index([name])
+  @@index([industry, employeeRange, country])
+  @@index([status])
+  @@map("global_companies")
+}
+
+enum GlobalCompanyStatus {
+  ACTIVE
+  INACTIVE
+  DISSOLVED
+  UNKNOWN
+}
+
+enum GlobalCompanySource {
+  // Tier 1 — Official government sources (confidence 10)
+  SIRENE
+  ZEFIX
+
+  // Tier 2 — Official publications (confidence 9)
+  SHAB
+  BODACC
+  TENDER_DISCOVERY
+
+  // Tier 3 — Premium enrichment APIs (confidence 8)
+  LUSHA
+
+  // Tier 4 — Structured third-party sources (confidence 7)
+  UNIPILE_LINKEDIN
+  GOOGLE_PLACES
+
+  // Tier 5 — Scraping / semi-structured (confidence 6)
+  WEBSITE_SCRAPING
+  SERP_API
+
+  // Tier 6 — User-provided (confidence 5)
+  USER_INPUT
+  MICROSOFT_CONTACTS
+  GOOGLE_CONTACTS
+
+  // Tier 7 — AI extraction (confidence 4)
+  DISCOVERY_AI_HAIKU
+
+  // Tier 8 — AI from news (confidence 3)
+  SIGNAL_DISCOVERY_HAIKU
+
+  // Tier 9 — Bulk import (confidence 2)
+  CSV_IMPORT
+
+  // Legacy values kept for backwards compatibility (mapped in upsert logic)
+  SIGNAL_DISCOVERY
+  MANUAL
+  SCRAPING
+}
+
+// ============================================
+// MODULE SIGNAL DETECTION
+// ============================================
+
+model SignalRule {
+  id              String            @id @default(cuid())
+  workspaceId     String
+
+  // IDENTITÉ
+  name            String
+  description     String?
+
+  // MODE & TYPE
+  mode            SignalRuleMode
+  signalType      DetectedSignalType
+  sourceType      SignalSource
+  isActive        Boolean           @default(true)
+
+  // PARAMÈTRES STRUCTURÉS
+  parameters      Json              @default("{}")
+
+  // URL RSS GÉNÉRÉE (pour rules CUSTOM)
+  generatedRssUrl String?
+
+  // FILTRE ICP (mode DISCOVERY)
+  icpFilter       Json?
+
+  // SCORING
+  scoreWeight     Int               @default(20)
+
+  // ACTIONS (préparé pour V2)
+  autoEnroll      Boolean           @default(false)
+  sequenceId      String?
+  notifyUser      Boolean           @default(true)
+
+  // EXÉCUTION
+  frequency       SignalFrequency   @default(DAILY)
+  lastRunAt       DateTime?
+  nextRunAt       DateTime          @default(now())
+
+  // RELATIONS
+  detectedSignals DetectedSignal[]
+  workspace       Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([workspaceId])
+  @@index([isActive, sourceType])
+  @@index([signalType, isActive])
+  @@map("signal_rules")
+}
+
+/// A signal detected for a specific lead (e.g. "hired sales rep", "raised
+/// funding", "new office opening"). Produced by the signal pipeline
+/// (src/lib/signals/runner.ts) from RSS feeds, tenders, and custom rules.
+model DetectedSignal {
+  id                  String              @id @default(cuid())
+  workspaceId         String
+  ruleId              String
+  globalCompanyId     String?
+  contactId           String?
+
+  // CONTENU
+  signalType          DetectedSignalType
+  title               String
+  summary             String?
+  rawData             Json
+  sourceUrl           String?
+
+  // ENTREPRISE EXTRAITE
+  detectedCompanyName String?
+
+  // SCORING
+  scoreWeight         Int
+
+  // STATUT
+  status              SignalStatus        @default(NEW)
+
+  // DÉDUPLICATION
+  deduplicationKey    String?
+
+  detectedAt          DateTime            @default(now())
+
+  // RELATIONS
+  rule                SignalRule           @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  workspace           Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([deduplicationKey, workspaceId])
+  @@index([workspaceId, status])
+  @@index([workspaceId, detectedAt(sort: Desc)])
+  @@index([globalCompanyId])
+  @@index([ruleId])
+  @@map("detected_signals")
+}
+
+/// Cached composite buying-signal score per (workspace, lead). Recomputed
+/// when new signals are detected. Drives the ranking in the Discovery view.
+model CompanySignalScore {
+  id              String    @id @default(cuid())
+  workspaceId     String
+  globalCompanyId String
+
+  intentScore     Int       @default(0)
+  signalCount     Int       @default(0)
+  lastSignalAt    DateTime?
+  thresholdReached Boolean  @default(false)
+
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([workspaceId, globalCompanyId])
+  @@index([workspaceId, intentScore(sort: Desc)])
+  @@map("company_signal_scores")
+}
+
+/// Per-workspace rule that decides who gets notified (which user) when a
+/// signal matches given criteria (type, score threshold, industry, etc.).
+model SignalRouting {
+  id              String              @id @default(cuid())
+  globalCompanyId String
+  workspaceId     String
+  signalTypes     DetectedSignalType[]
+
+  workspace       Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@unique([globalCompanyId, workspaceId])
+  @@index([globalCompanyId])
+  @@index([workspaceId])
+  @@map("signal_routings")
+}
+
+/// RSS or API feed configuration consumed by the signal pipeline. Each
+/// feed yields candidate articles that go through entity extraction +
+/// scoring + routing.
+model SignalFeedSource {
+  id              String              @id @default(cuid())
+  name            String
+  signalType      DetectedSignalType
+  rssUrl          String
+  language        String              @default("fr")
+  geo             String[]
+  isActive        Boolean             @default(true)
+  lastFetchedAt   DateTime?
+  lastArticleDate DateTime?
+
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([isActive, signalType])
+  @@map("signal_feed_sources")
+}
+
+// --- ENUMS Signal Detection ---
+
+enum DetectedSignalType {
+  FUNDING
+  HIRING_KEY_ROLE
+  NEW_EXECUTIVE
+  EXPANSION_SIGNAL
+  MERGER_ACQUISITION
+  JOB_CHANGE
+  CUSTOM
+  // Étape 15 — pain/risk signals (Google News)
+  DATA_BREACH
+  REGULATORY_SANCTION
+  PROFIT_WARNING
+  PARTNERSHIP
+  // Étape 16 — public tenders (BOAMP + simap)
+  PUBLIC_TENDER
+}
+
+enum SignalRuleMode {
+  SURVEILLANCE
+  DISCOVERY
+}
+
+enum SignalSource {
+  GOOGLE_NEWS_RSS
+  UNIPILE
+  TENDER_API
+}
+
+enum SignalFrequency {
+  EVERY_6H
+  DAILY
+  WEEKLY
+}
+
+enum SignalStatus {
+  NEW
+  PENDING_RESOLUTION
+  RESOLVED
+  ACTED_ON
+  DISMISSED
+}
+
+// ============================================
+// MARCHÉS PUBLICS — Table centralisée partagée
+// Collecte quotidienne depuis BOAMP (France) + simap.ch (Suisse).
+// Aucune référence workspaceId : la base est partagée entre tous les workspaces,
+// les filtres utilisateur sont appliqués côté lecture (API /api/tenders).
+//
+// Architecture centralisée = coût API externe constant (~10 req/jour)
+// quel que soit le nombre d'utilisateurs.
+// ============================================
+
+/// Public procurement tender (e.g. French BOAMP, Swiss simap.ch). Imported
+/// daily by src/lib/tenders/runner.ts. Tenders that match a workspace's
+/// CPV-code subscriptions get surfaced as buying signals.
+model PublicTender {
+  id              String           @id @default(cuid())
+
+  // IDENTIFIANT SOURCE (pour déduplication inter-sources)
+  externalId      String           // ID natif dans BOAMP / simap
+  source          PublicTenderSource
+
+  // CONTENU
+  title           String
+  description     String?          @db.Text
+  sourceUrl       String           // URL vers l'annonce officielle
+
+  // ACHETEUR
+  buyerName       String           // "Ville de Lausanne", "Conseil régional IDF"
+  buyerCountry    String           // "CH", "FR"
+  buyerRegion     String?          // canton ou région
+  buyerType       String?          // "commune", "état", "établissement public"
+
+  // CLASSIFICATION
+  cpvCodes        String[]         // Codes CPV (Common Procurement Vocabulary)
+  categoryLabel   String?          // Libellé du secteur lisible
+
+  // FINANCIER
+  budgetMin       Float?
+  budgetMax       Float?
+  currency        String           @default("EUR")
+
+  // DATES
+  publishedAt     DateTime         // Date de publication officielle
+  deadline        DateTime?        // Date limite de réponse
+  fetchedAt       DateTime         @default(now())
+
+  // CONTACT ADJUDICATEUR
+  contactName     String?          // Personne de contact
+  contactEmail    String?
+  contactPhone    String?
+
+  // ADJUDICATION (award tenders)
+  awardDate       DateTime?        // Date de décision d'adjudication
+  awardVendors    Json?            // [{name, address, price, currency}]
+  numberOfBids    Int?             // Nombre de soumissions reçues
+
+  // MÉTADONNÉES
+  language        String           @default("fr")
+  status          PublicTenderStatus @default(OPEN)
+  rawData         Json             // Données brutes pour debug/audit
+
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@unique([source, externalId])
+  @@index([buyerCountry, publishedAt(sort: Desc)])
+  @@index([publishedAt(sort: Desc)])
+  @@index([deadline])
+  @@index([status, publishedAt(sort: Desc)])
+  // Post-migration SQL (for CPV array search):
+  //   CREATE INDEX idx_public_tenders_cpv_gin ON "public_tenders" USING GIN (cpv_codes);
+  //   CREATE INDEX idx_public_tenders_title_trgm ON "public_tenders" USING GIN (title gin_trgm_ops);
+  @@map("public_tenders")
+}
+
+enum PublicTenderSource {
+  BOAMP
+  SIMAP
+  TED
+}
+
+enum PublicTenderStatus {
+  OPEN
+  CLOSED
+  CANCELLED
+  AWARDED
+}
+
+// ── Import Jobs (Inngest-powered background imports) ─────────────────────────
+
+/// Async batch import (CSV upload, LinkedIn saved-search export, Sales
+/// Navigator export). Processed by the import Inngest workers; progress
+/// is tracked here so the UI can show a live status bar.
+model ImportJob {
+  id             String    @id @default(cuid())
+  workspace_id   String
+  type           String    // "linkedin_people", "sales_navigator", "csv", "cadence_enrich"
+  status         String    @default("pending") // pending, processing, completed, failed, cancelled
+  total          Int       @default(0)
+  processed      Int       @default(0)
+  succeeded      Int       @default(0)
+  failed         Int       @default(0)
+  error_message  String?
+  cadence_id     String?   // linked cadence for cadence_enrich jobs
+  created_by     String
+  created_at     DateTime  @default(now())
+  completed_at   DateTime?
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@index([workspace_id])
+  @@map("import_jobs")
+}
+
+// ── API cost metering ────────────────────────────────────────────────────────
+
+/// One row per paid external-API call (Anthropic, Serper, Lusha, Dropcontact).
+/// Pure observability: records tokens / units and the computed € cost so the
+/// real cost of a workspace can be measured before pricing decisions. No
+/// enforcement — see scripts/cost-report.ts for the aggregation.
+model ApiUsageEvent {
+  id            String   @id @default(cuid())
+  workspace_id  String
+  provider      String   // anthropic | serper | lusha | dropcontact
+  operation     String   // lead-summary | cadence-message | discovery-search | enrich-email | ...
+  model         String?  // claude-haiku-4-5-* | claude-sonnet-4-6 | null for non-AI
+  input_tokens  Int      @default(0)
+  output_tokens Int      @default(0)
+  units         Int      @default(1) // Serper calls / Lusha credits / enrichments
+  cost_eur      Float    @default(0) // computed at insert time
+  created_at    DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@index([workspace_id, created_at])
+  @@index([provider, created_at])
+  @@map("api_usage_events")
+}
+
+/// One row per outbound LinkedIn (Unipile) action — search, profile view,
+/// company view, reply check, import. Excludes cadence sends, which are
+/// already cadred by DAILY_LIMITS + HOURLY_LINKEDIN_CAP in unipile.ts and
+/// cadence-send-utils.ts. Visibility + recommendation, no hard cap.
+model LinkedInActionLog {
+  id           String   @id @default(cuid())
+  user_id      String
+  workspace_id String
+  action_type  String   // search | profile_view | company_view | reply_check | import
+  source       String?  // function name / route / job for debugging
+  created_at   DateTime @default(now())
+
+  @@index([user_id, created_at])
+  @@index([workspace_id, created_at])
+  @@map("linkedin_action_log")
+}
+
+/// Credit balances for a workspace (Cloud edition only). `*_included` is the
+/// monthly per-seat allowance, reset each billing cycle; `*_topup` is purchased
+/// credit that persists. Consumption draws from included first, then topup.
+model WorkspaceCredits {
+  id              String    @id @default(cuid())
+  workspace_id    String    @unique
+  ai_included     Int       @default(0)
+  ai_topup        Int       @default(0)
+  enrich_included Int       @default(0)
+  enrich_topup    Int       @default(0)
+  period_end      DateTime?
+  created_at      DateTime  @default(now())
+  updated_at      DateTime  @default(now()) @updatedAt
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@map("workspace_credits")
+}
+
+/// Append-only audit of every credit movement (grant, top-up, consumption).
+model CreditLedger {
+  id            String   @id @default(cuid())
+  workspace_id  String
+  type          String   // ai | enrichment
+  delta         Int      // negative = consumption, positive = grant/topup
+  reason        String   // operation label | monthly-grant | topup | plan-change
+  balance_after Int
+  created_at    DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@index([workspace_id, created_at])
+  @@map("credit_ledger")
+}
+
+/// Stripe subscription state for a workspace (per-seat Pro plan).
+model WorkspaceSubscription {
+  id                     String    @id @default(cuid())
+  workspace_id           String    @unique
+  stripe_customer_id     String?
+  stripe_subscription_id String?
+  status                 String    @default("none") // none | trialing | active | past_due | canceled
+  seats                  Int       @default(1)
+  currency               String    @default("eur") // eur | chf — fixed at first checkout
+  current_period_end     DateTime?
+  created_at             DateTime  @default(now())
+  updated_at             DateTime  @default(now()) @updatedAt
+
+  workspace Workspace @relation(fields: [workspace_id], references: [id])
+
+  @@map("workspace_subscriptions")
+}
+
+/// Idempotency guard: one row per Stripe webhook event already handled, so a
+/// redelivered event never double-credits a workspace.
+model ProcessedStripeEvent {
+  id         String   @id // the Stripe event id (evt_...)
+  created_at DateTime @default(now())
+
+  @@map("processed_stripe_events")
+}

@@ -1,0 +1,44 @@
+# Local development environment for SalesIQ.
+#
+# Brings up:
+#   - postgres 16 on localhost:5432 (db=salesiq, user/pass=postgres)
+#   - inngest dev server on localhost:8288 with a web UI for inspecting runs
+#
+# Usage:
+#   docker compose up -d        # start
+#   docker compose down         # stop
+#   docker compose down -v      # stop and wipe the database
+#
+# After `up -d`, run `npx prisma db push` once to apply the schema.
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: salesiq-postgres
+    restart: unless-stopped
+    ports:
+      - '5432:5432'
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: salesiq
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d salesiq']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  inngest:
+    image: inngest/inngest:latest
+    container_name: salesiq-inngest
+    restart: unless-stopped
+    ports:
+      - '8288:8288'
+    command: ['inngest', 'dev', '-u', 'http://host.docker.internal:3000/api/inngest']
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+
+volumes:
+  pgdata:
