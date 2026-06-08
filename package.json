@@ -96,7 +96,7 @@
     "prettier": "^3.8.3",
     "supertest": "^7.2.2",
     "tailwindcss": "^4",
-    "testcontainers": "^10.28.0",
+    "testcontainers": "^12.0.1",
     "tsx": "^4.22.1",
     "typescript": "^5",
     "vitest": "^2.1.9"
