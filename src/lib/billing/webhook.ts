@@ -17,6 +17,7 @@ import {
   revokeMonthlyCredits,
   type CreditType,
 } from '@/lib/credits/service'
+import { disconnectUnipileForWorkspace } from '@/lib/unipile-disconnect'
 
 /** Stripe subscription → workspace id (set as metadata at checkout, with a
  *  customer-id fallback). */
@@ -172,11 +173,18 @@ export async function handleEvent(event: Stripe.Event): Promise<void> {
       await grantForPeriod(sub)
       break
     }
-    // Cancellation — sync to `free` and revoke the included allowance.
+    // Cancellation — sync to `free`, revoke the included allowance, and release
+    // every LinkedIn Unipile seat so we stop paying Unipile for a workspace
+    // that no longer pays us.
     case 'customer.subscription.deleted': {
       const sub = event.data.object as Stripe.Subscription
       const workspaceId = await syncSubscription(sub)
-      if (workspaceId) await revokeMonthlyCredits(workspaceId)
+      if (workspaceId) {
+        await revokeMonthlyCredits(workspaceId)
+        await disconnectUnipileForWorkspace(workspaceId).catch((err) =>
+          logError('billing.webhook.disconnect-unipile', err),
+        )
+      }
       break
     }
     // Renewal — backup grant path (subscription.updated also covers this).

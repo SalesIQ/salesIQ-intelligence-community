@@ -15,6 +15,7 @@ import {
 } from '@/lib/inngest/owner-notifications'
 import { syncSeatsFn } from '@/lib/inngest/sync-seats'
 import { reconcileSeats } from '@/lib/inngest/reconcile-seats'
+import { sweepUnipile } from '@/lib/inngest/sweep-unipile'
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
@@ -32,5 +33,6 @@ export const { GET, POST, PUT } = serve({
     ownerNotifySeatSyncFailed,
     syncSeatsFn,
     reconcileSeats,
+    sweepUnipile,
   ],
 })

@@ -1,5 +1,5 @@
 /**
- * One-shot setup of the Stripe Customer Portal configuration (test mode).
+ * One-shot setup of the Stripe Customer Portal configuration.
  *
  * The portal lets customers update their card, see invoices, and cancel —
  * cancellation set to `at_period_end` so a customer keeps access and credits
@@ -8,7 +8,11 @@
  * Idempotent: the config is tagged with `salesiq: 'portal'` metadata, so
  * re-running updates the existing one instead of creating a duplicate.
  *
- * Run: STRIPE key must be in .env.local, then `npx tsx scripts/stripe-portal-setup.ts`
+ * Test mode (default):
+ *   STRIPE_SECRET_KEY=sk_test_... npx tsx scripts/stripe-portal-setup.ts
+ *
+ * Live mode (requires explicit opt-in to prevent accidents):
+ *   STRIPE_SECRET_KEY=sk_live_... STRIPE_ALLOW_LIVE=1 npx tsx scripts/stripe-portal-setup.ts
  */
 import { config } from 'dotenv'
 config({ path: '.env.local' })
@@ -17,13 +21,23 @@ import Stripe from 'stripe'
 
 const key = process.env.STRIPE_SECRET_KEY
 if (!key) {
-  console.error('✗ STRIPE_SECRET_KEY absent de .env.local')
+  console.error('✗ STRIPE_SECRET_KEY absent de l’environnement')
   process.exit(1)
 }
-if (!key.startsWith('sk_test_')) {
-  console.error('✗ La clé n’est pas une clé de test (sk_test_). Abandon par sécurité.')
+
+const isLive = key.startsWith('sk_live_')
+const isTest = key.startsWith('sk_test_')
+if (!isLive && !isTest) {
+  console.error('✗ STRIPE_SECRET_KEY ne ressemble pas à une clé Stripe (sk_test_ ou sk_live_).')
   process.exit(1)
 }
+if (isLive && process.env.STRIPE_ALLOW_LIVE !== '1') {
+  console.error(
+    '✗ Clé LIVE détectée. Pour confirmer, relance avec STRIPE_ALLOW_LIVE=1 — sinon ce script refuse de toucher à la prod par sécurité.',
+  )
+  process.exit(1)
+}
+console.log(isLive ? '⚠️  MODE LIVE — création du portail sur la vraie compte' : '→ mode test')
 
 const stripe = new Stripe(key, { apiVersion: '2026-04-22.dahlia' })
 

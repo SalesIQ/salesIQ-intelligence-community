@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import toast from 'react-hot-toast'
 
 interface Props {
   provider: string
@@ -33,6 +34,11 @@ export default function ConnectionCard({
       const data = await res.json()
       if (!data.url) {
         setLoading(false)
+        if (data.message) {
+          toast.error(data.message)
+        } else if (data.error) {
+          toast.error(data.error)
+        }
         return
       }
 

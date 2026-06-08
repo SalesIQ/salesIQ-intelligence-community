@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma'
 import { requireUser } from '@/lib/auth'
 import { logError } from '@/lib/logger'
 import { signCallbackParams } from '@/lib/encryption'
+import { canWorkspaceConnectUnipile } from '@/lib/unipile-disconnect'
 
 export async function DELETE() {
   try {
@@ -57,6 +58,21 @@ export async function POST() {
 
     if (!dsn || !apiKey) {
       return NextResponse.json({ error: 'Unipile non configuré' }, { status: 400 })
+    }
+
+    // Pre-flight: refuse the connect if the workspace can't sustain a Unipile
+    // seat (trial expired, subscription canceled, etc.). Always allowed in
+    // self-hosted mode — getWorkspaceAccess returns productive=true.
+    const allowed = await canWorkspaceConnectUnipile(workspaceId)
+    if (!allowed) {
+      return NextResponse.json(
+        {
+          error: 'subscription_required',
+          message:
+            'Une souscription active est requise pour connecter LinkedIn. Souscris ou prolonge ton essai depuis Paramètres → Facturation.',
+        },
+        { status: 402 },
+      )
     }
 
     const expiresOn = new Date(Date.now() + 30 * 60 * 1000).toISOString()
