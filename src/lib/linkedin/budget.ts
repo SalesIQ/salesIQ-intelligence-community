@@ -30,6 +30,8 @@ export type LinkedInActionType =
   | 'company_view'
   | 'reply_check'
   | 'import'
+  | 'invite_ad_hoc'
+  | 'message_ad_hoc'
 
 export interface DailyBreakdown {
   search: number
@@ -126,8 +128,10 @@ export async function getDailyBreakdown(userId: string): Promise<DailyBreakdown>
     import: 0,
   }
   for (const r of rows) {
+    // Only the 5 breakdown buckets are counted here — ad-hoc invites/messages
+    // are tracked separately by `cap-check.ts` for the cadence-shared budget.
     if (r.action_type in out) {
-      out[r.action_type as LinkedInActionType] = r._count._all
+      out[r.action_type as keyof DailyBreakdown] = r._count._all
     }
   }
   return out

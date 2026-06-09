@@ -100,6 +100,14 @@ export default function PrivacyPage() {
         </li>
       </ul>
 
+      <h2>3a. LinkedIn connection-status cache</h2>
+      <p>
+        To avoid repeated calls to LinkedIn every time you open a contact card, SalesIQ Cloud caches
+        whether your LinkedIn account is already connected to that contact. This cached snapshot (
+        <em>connected</em>, <em>pending</em>, or <em>not connected</em>) is refreshed at most every
+        7 days and is deleted as soon as the underlying contact is removed from your workspace.
+      </p>
+
       <h2>4. Your rights</h2>
       <p>Under GDPR and similar regulations, you have the right to:</p>
       <ul>

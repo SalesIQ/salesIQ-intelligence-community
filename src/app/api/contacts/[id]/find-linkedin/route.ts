@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { requireWorkspaceId } from '@/lib/auth'
+import { requireUser } from '@/lib/auth'
 import { assertWorkspaceActive } from '@/lib/billing/trial'
 import { searchLinkedInProfile, extractJobTitle } from '@/lib/unipile'
+import { refreshConnectionStatus } from '@/lib/linkedin/connection'
 import { logError } from '@/lib/logger'
 
 /**
@@ -11,7 +12,7 @@ import { logError } from '@/lib/logger'
  */
 export async function POST(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const workspaceId = await requireWorkspaceId()
+    const { userId, workspaceId } = await requireUser()
     const { id } = await params
 
     const trialGate = await assertWorkspaceActive(workspaceId)
@@ -92,6 +93,15 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
           console.log(`[find-linkedin] Lead enriched:`, leadUpdate)
         }
       }
+    }
+
+    // Warm the connection-status cache so the UI can show the right action
+    // button (invite vs message) without an extra user click. Fire-and-forget
+    // — never blocks the find response and is a no-op without a LinkedIn URL.
+    if (result.url) {
+      refreshConnectionStatus(id, userId).catch((err) =>
+        logError('find-linkedin.refresh-connection', err),
+      )
     }
 
     return NextResponse.json({

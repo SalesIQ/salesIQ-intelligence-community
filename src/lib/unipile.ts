@@ -822,6 +822,49 @@ export async function getLinkedInCompanyProfile(
  * @param linkedinUrl — the contact's LinkedIn profile URL
  * @returns { messageId, chatId } or null
  */
+/**
+ * Resolve a LinkedIn public identifier (the `/in/<slug>` part of the URL)
+ * into the provider-specific internal ID (LinkedIn URN) that Unipile's
+ * `/users/invite` endpoint requires. Returns `null` on lookup failure.
+ *
+ * LinkedIn's `/users/invite` rejects the public slug with
+ * `errors/invalid_parameters: User ID does not match provider's expected
+ * format`, so the slug has to be exchanged for the URN first via a profile
+ * GET. The GET endpoint accepts either form.
+ */
+async function resolveLinkedInProviderId(
+  identifier: string,
+  accountId: string,
+): Promise<string | null> {
+  if (!UNIPILE_DSN || !UNIPILE_API_KEY) return null
+
+  // Always do the GET lookup. Earlier we tried to short-circuit when the slug
+  // looked like an URN already, but the heuristic mis-classified slugs with
+  // non-ASCII characters (e.g. accented French names) and we ended up sending
+  // a URL-encoded slug to /users/invite — which Unipile rejects.
+
+  try {
+    const res = await fetch(
+      `https://${UNIPILE_DSN}/api/v1/users/${encodeURIComponent(identifier)}?account_id=${accountId}`,
+      { headers: { 'X-API-KEY': UNIPILE_API_KEY } },
+    )
+    if (!res.ok) {
+      console.error(`[Unipile] Resolve provider_id failed ${res.status}: ${await res.text()}`)
+      return null
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const data: any = await res.json()
+    const providerId = data.provider_id || null
+    if (!providerId) {
+      console.error('[Unipile] Profile fetch returned no provider_id, fields:', Object.keys(data))
+    }
+    return providerId
+  } catch (err) {
+    console.error('[Unipile] Resolve provider_id error:', err instanceof Error ? err.message : err)
+    return null
+  }
+}
+
 export async function sendLinkedInInvite(
   linkedinUrl: string,
   userId?: string,
@@ -830,11 +873,14 @@ export async function sendLinkedInInvite(
   if (!UNIPILE_DSN || !UNIPILE_API_KEY || !accountId) return null
 
   try {
-    const identifier = extractLinkedInIdentifier(linkedinUrl)
-    if (!identifier) {
+    const slug = extractLinkedInIdentifier(linkedinUrl)
+    if (!slug) {
       console.error('[Unipile] Cannot extract LinkedIn identifier from:', linkedinUrl)
       return null
     }
+
+    const providerId = await resolveLinkedInProviderId(slug, accountId)
+    if (!providerId) return null
 
     const res = await fetch(`https://${UNIPILE_DSN}/api/v1/users/invite`, {
       method: 'POST',
@@ -844,7 +890,7 @@ export async function sendLinkedInInvite(
       },
       body: JSON.stringify({
         account_id: accountId,
-        provider_id: identifier,
+        provider_id: providerId,
       }),
     })
 
@@ -853,6 +899,17 @@ export async function sendLinkedInInvite(
       console.error(`[Unipile] Invite failed ${res.status}: ${body}`)
       const restriction = detectRestriction(res.status, body)
       if (restriction) return { restricted: true, reason: restriction }
+      // Surface common non-restriction Unipile failures (LinkedIn rate-limits,
+      // already-connected, etc.) as restrictions so the caller can display a
+      // specific message. The reason string here is the Unipile error type
+      // (e.g. `already_invited_recently`) so callers can match on it.
+      try {
+        const parsed = JSON.parse(body)
+        const type = typeof parsed?.type === 'string' ? parsed.type.replace(/^errors\//, '') : null
+        if (type) return { restricted: true, reason: type }
+      } catch {
+        /* body wasn't JSON, fall through */
+      }
       return null
     }
 
@@ -882,11 +939,17 @@ export async function sendLinkedInMessage(
   if (!UNIPILE_DSN || !UNIPILE_API_KEY || !accountId) return null
 
   try {
-    const identifier = extractLinkedInIdentifier(linkedinUrl)
-    if (!identifier) return null
+    const slug = extractLinkedInIdentifier(linkedinUrl)
+    if (!slug) return null
 
-    // Send message — Unipile handles finding/creating the chat
-    const res = await fetch(`https://${UNIPILE_DSN}/api/v1/chats/message`, {
+    // `attendees_ids` must be a LinkedIn URN (ACo… / ACw… / AE…), not the
+    // public slug — same resolution path as `sendLinkedInInvite`.
+    const providerId = await resolveLinkedInProviderId(slug, accountId)
+    if (!providerId) return null
+
+    // Start a chat (Unipile auto-detects an existing chat with this attendee
+    // and posts the message there instead of creating a duplicate).
+    const res = await fetch(`https://${UNIPILE_DSN}/api/v1/chats`, {
       method: 'POST',
       headers: {
         'X-API-KEY': UNIPILE_API_KEY,
@@ -894,7 +957,7 @@ export async function sendLinkedInMessage(
       },
       body: JSON.stringify({
         account_id: accountId,
-        attendees_ids: [identifier],
+        attendees_ids: [providerId],
         text: message,
       }),
     })
@@ -904,6 +967,13 @@ export async function sendLinkedInMessage(
       console.error(`[Unipile] LinkedIn msg failed ${res.status}: ${body}`)
       const restriction = detectRestriction(res.status, body)
       if (restriction) return { restricted: true, reason: restriction }
+      try {
+        const parsed = JSON.parse(body)
+        const type = typeof parsed?.type === 'string' ? parsed.type.replace(/^errors\//, '') : null
+        if (type) return { restricted: true, reason: type }
+      } catch {
+        /* not JSON */
+      }
       return null
     }
 
@@ -921,7 +991,7 @@ export async function sendLinkedInMessage(
       })
       const wsId = user?.workspace_id || uid
       const contact = await prisma.contact.findFirst({
-        where: { linkedin_url: { contains: identifier } },
+        where: { linkedin_url: { contains: slug } },
         select: { id: true, lead_id: true },
       })
       await prisma.message.create({
@@ -985,13 +1055,28 @@ export async function checkConnectionAccepted(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const data: any = await res.json()
 
-    // Unipile returns relationship/connection status
-    const status = (data.relationship || data.connection_status || data.distance || '')
+    // Unipile's LinkedIn profile schema reports the network distance as
+    // `network_distance: "FIRST_DEGREE" | "SECOND_DEGREE" | ...`. We
+    // intentionally accept several historical field names + a boolean
+    // fallback so a future schema change won't silently break detection.
+    const distance = (
+      data.network_distance ||
+      data.relationship ||
+      data.connection_status ||
+      data.distance ||
+      data.connection_degree ||
+      ''
+    )
       .toString()
       .toLowerCase()
-    return (
-      status === 'first' || status === 'connected' || status === '1' || status === 'first_degree'
-    )
+    const isFirstDegree =
+      distance === 'first_degree' ||
+      distance === 'first' ||
+      distance === 'connected' ||
+      distance === '1' ||
+      data.is_relationship === true ||
+      data.is_connection === true
+    return isFirstDegree
   } catch {
     return false
   }
@@ -1234,7 +1319,7 @@ export async function searchSalesNavigator(
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-function extractLinkedInIdentifier(url: string): string | null {
+export function extractLinkedInIdentifier(url: string): string | null {
   const match = url.match(/linkedin\.com\/in\/([^/?]+)/)
   return match ? match[1] : null
 }

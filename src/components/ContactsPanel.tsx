@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, type Dispatch, type SetStateAction } from 'react'
 import toast from 'react-hot-toast'
 import AddToCadenceModal from './AddToCadenceModal'
 import { notifyCreditsChanged } from '@/lib/client/credits-events'
@@ -19,9 +19,20 @@ export interface SavedContact {
   personal_phone: string | null
   linkedin_url: string | null
   linkedin_search_status: string | null
+  // Cached LinkedIn relationship between the workspace user and this contact.
+  // Refreshed lazily (TTL ~7 days) — see lib/linkedin/connection.ts.
+  linkedin_connection_status: 'connected' | 'pending' | 'not_connected' | null
+  linkedin_connection_checked_at: string | null
   country: string | null
   city: string | null
   company_name: string | null
+}
+
+const LINKEDIN_STATUS_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+function isLinkedInStatusStale(checkedAt: string | null): boolean {
+  if (!checkedAt) return true
+  return Date.now() - new Date(checkedAt).getTime() > LINKEDIN_STATUS_TTL_MS
 }
 
 /** Returns the best email for sending: direct > generic */
@@ -110,6 +121,83 @@ function Spinner({ size = 'sm' }: { size?: 'sm' | 'md' }) {
       <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
     </svg>
+  )
+}
+
+function LinkedInContactActions({
+  contact,
+  isChecking,
+  isSendingInvite,
+  isStale,
+  isComposerOpen,
+  onCheckStatus,
+  onSendInvite,
+  onStartMessage,
+}: {
+  contact: SavedContact
+  isChecking: boolean
+  isSendingInvite: boolean
+  isStale: boolean
+  isComposerOpen: boolean
+  onCheckStatus: () => void
+  onSendInvite: () => void
+  onStartMessage: () => void
+}) {
+  const status = contact.linkedin_connection_status
+  const needsCheck = !status || isStale
+  // Block everything while any action for this contact is in flight, but each
+  // button only flips to its loading label when its OWN action is running.
+  const anyLoading = isChecking || isSendingInvite
+
+  return (
+    <div className="flex items-center gap-2 pl-[3.5rem]">
+      {needsCheck && (
+        <button
+          onClick={onCheckStatus}
+          disabled={anyLoading}
+          className="text-[10px] text-[var(--violet-text)] hover:underline disabled:opacity-50 transition"
+        >
+          {isChecking ? 'Vérification…' : 'Vérifier statut LinkedIn'}
+        </button>
+      )}
+      {!needsCheck && status === 'not_connected' && (
+        <button
+          onClick={onSendInvite}
+          disabled={anyLoading}
+          className="text-[10px] text-[var(--violet-text)] hover:underline disabled:opacity-50 transition"
+        >
+          {isSendingInvite ? 'Envoi…' : 'Envoyer invitation LinkedIn'}
+        </button>
+      )}
+      {!needsCheck && status === 'pending' && (
+        <span className="text-[9px] text-[var(--amber-text)] border border-[var(--amber-border)]/60 rounded-full px-1.5 py-0.5">
+          Invitation envoyée
+        </span>
+      )}
+      {!needsCheck && status === 'connected' && (
+        <button
+          onClick={onStartMessage}
+          disabled={anyLoading || isComposerOpen}
+          className="text-[10px] text-[var(--violet-text)] hover:underline disabled:opacity-50 transition"
+        >
+          {isComposerOpen ? 'Composer ouvert…' : 'Envoyer message LinkedIn'}
+        </button>
+      )}
+      {/* Always-on refresh: even on a fresh `not_connected` or `connected`
+          status, the user might know via a 3rd channel that the relationship
+          changed (the friend accepted on LinkedIn directly) and want to pull
+          a fresh state without waiting for the 7-day TTL. */}
+      {!needsCheck && (
+        <button
+          onClick={onCheckStatus}
+          disabled={anyLoading}
+          title="Re-vérifier le statut de connexion auprès de LinkedIn"
+          className="text-[10px] text-[var(--text-tertiary)] hover:underline disabled:opacity-50 transition"
+        >
+          {isChecking ? 'Vérification…' : 'Vérifier le statut'}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -226,6 +314,142 @@ export default function ContactsPanel({
   const [emailingContactId, setEmailingContactId] = useState<string | null>(null)
   const [emailForm, setEmailForm] = useState({ subject: '', body: '' })
   const [sendingEmail, setSendingEmail] = useState(false)
+
+  // LinkedIn actions from contact (invite, message, status check)
+  // Separate sets for distinct actions so each button only animates when ITS
+  // own action is in flight (otherwise clicking ↻ would flash "Envoi…" on the
+  // adjacent "Envoyer invitation" button via shared loading state).
+  const [linkedinCheckingIds, setLinkedinCheckingIds] = useState<Set<string>>(new Set())
+  const [linkedinSendingInviteIds, setLinkedinSendingInviteIds] = useState<Set<string>>(new Set())
+  const [linkedinMessagingContactId, setLinkedinMessagingContactId] = useState<string | null>(null)
+  const [linkedinMessageBody, setLinkedinMessageBody] = useState('')
+  const [linkedinMessageContext, setLinkedinMessageContext] = useState('')
+  const [linkedinMessageObjective, setLinkedinMessageObjective] = useState('')
+  const [generatingLinkedinMessage, setGeneratingLinkedinMessage] = useState(false)
+  const [sendingLinkedinMessage, setSendingLinkedinMessage] = useState(false)
+
+  function toggleIdInSet(
+    setter: Dispatch<SetStateAction<Set<string>>>,
+    contactId: string,
+    value: boolean,
+  ) {
+    setter((prev) => {
+      const next = new Set(prev)
+      if (value) next.add(contactId)
+      else next.delete(contactId)
+      return next
+    })
+  }
+
+  function patchContactLocally(contactId: string, patch: Partial<SavedContact>) {
+    setContacts((prev) => prev.map((c) => (c.id === contactId ? { ...c, ...patch } : c)))
+  }
+
+  async function checkLinkedInConnection(contact: SavedContact) {
+    toggleIdInSet(setLinkedinCheckingIds, contact.id, true)
+    try {
+      const res = await fetch(`/api/contacts/${contact.id}/check-linkedin-connection`, {
+        method: 'POST',
+      })
+      const data = await res.json()
+      if (data.success) {
+        patchContactLocally(contact.id, {
+          linkedin_connection_status: data.status,
+          linkedin_connection_checked_at: data.checkedAt,
+        })
+      } else {
+        toast.error(data.error || 'Vérification impossible')
+      }
+    } catch {
+      toast.error('Erreur réseau')
+    } finally {
+      toggleIdInSet(setLinkedinCheckingIds, contact.id, false)
+    }
+  }
+
+  async function sendLinkedInInviteToContact(contact: SavedContact) {
+    toggleIdInSet(setLinkedinSendingInviteIds, contact.id, true)
+    try {
+      const res = await fetch(`/api/contacts/${contact.id}/send-linkedin-invite`, {
+        method: 'POST',
+      })
+      const data = await res.json()
+      if (data.success) {
+        patchContactLocally(contact.id, {
+          linkedin_connection_status: 'pending',
+          linkedin_connection_checked_at: new Date().toISOString(),
+        })
+        toast.success('Invitation envoyée')
+      } else {
+        toast.error(data.error || 'Erreur envoi')
+      }
+    } catch {
+      toast.error('Erreur réseau')
+    } finally {
+      toggleIdInSet(setLinkedinSendingInviteIds, contact.id, false)
+    }
+  }
+
+  function startLinkedInMessage(contact: SavedContact) {
+    setEmailingContactId(null) // close email form if open
+    setLinkedinMessagingContactId(contact.id)
+    setLinkedinMessageBody('')
+    setLinkedinMessageContext('')
+    setLinkedinMessageObjective('')
+  }
+
+  async function generateLinkedInMessageBody(contact: SavedContact) {
+    setGeneratingLinkedinMessage(true)
+    try {
+      const res = await fetch(`/api/contacts/${contact.id}/generate-linkedin-message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userContext: linkedinMessageContext.trim() || undefined,
+          userObjective: linkedinMessageObjective.trim() || undefined,
+        }),
+      })
+      const data = await res.json()
+      if (data.success && data.message) {
+        notifyCreditsChanged()
+        setLinkedinMessageBody(data.message)
+      } else {
+        toast.error(data.error || 'Erreur génération')
+      }
+    } catch {
+      toast.error('Erreur réseau')
+    } finally {
+      setGeneratingLinkedinMessage(false)
+    }
+  }
+
+  async function sendLinkedInMessageToContact() {
+    if (!linkedinMessagingContactId) return
+    if (!linkedinMessageBody.trim()) {
+      toast.error('Message requis')
+      return
+    }
+    setSendingLinkedinMessage(true)
+    try {
+      const res = await fetch(`/api/contacts/${linkedinMessagingContactId}/send-linkedin-message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: linkedinMessageBody.trim() }),
+      })
+      const data = await res.json()
+      if (data.success) {
+        toast.success('Message LinkedIn envoyé')
+        setLinkedinMessagingContactId(null)
+        setLinkedinMessageBody('')
+      } else {
+        toast.error(data.error || 'Erreur envoi')
+      }
+    } catch {
+      toast.error('Erreur réseau')
+    } finally {
+      setSendingLinkedinMessage(false)
+    }
+  }
 
   function startEditContact(c: SavedContact) {
     setEmailingContactId(null) // close email form
@@ -914,22 +1138,34 @@ export default function ContactsPanel({
             <div className="space-y-1.5">
               {/* LinkedIn */}
               {contact.linkedin_url ? (
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-[var(--text-tertiary)] w-12 shrink-0">
-                    LinkedIn
-                  </span>
-                  <a
-                    href={contact.linkedin_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-xs text-[var(--accent-text)] hover:text-[var(--accent-text)] transition flex-1 truncate"
-                  >
-                    Voir le profil →
-                  </a>
-                  <span className="text-[9px] text-[var(--emerald-text)] border border-[var(--emerald-border)]/60 rounded-full px-1.5 py-0.5 shrink-0">
-                    LinkedIn trouvé
-                  </span>
-                </div>
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-[var(--text-tertiary)] w-12 shrink-0">
+                      LinkedIn
+                    </span>
+                    <a
+                      href={contact.linkedin_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs text-[var(--accent-text)] hover:text-[var(--accent-text)] transition flex-1 truncate"
+                    >
+                      Voir le profil →
+                    </a>
+                    <span className="text-[9px] text-[var(--emerald-text)] border border-[var(--emerald-border)]/60 rounded-full px-1.5 py-0.5 shrink-0">
+                      LinkedIn trouvé
+                    </span>
+                  </div>
+                  <LinkedInContactActions
+                    contact={contact}
+                    isChecking={linkedinCheckingIds.has(contact.id)}
+                    isSendingInvite={linkedinSendingInviteIds.has(contact.id)}
+                    isStale={isLinkedInStatusStale(contact.linkedin_connection_checked_at)}
+                    isComposerOpen={linkedinMessagingContactId === contact.id}
+                    onCheckStatus={() => checkLinkedInConnection(contact)}
+                    onSendInvite={() => sendLinkedInInviteToContact(contact)}
+                    onStartMessage={() => startLinkedInMessage(contact)}
+                  />
+                </>
               ) : (
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] text-[var(--text-tertiary)] w-12 shrink-0">
@@ -1292,6 +1528,70 @@ export default function ContactsPanel({
                   </button>
                   <button
                     onClick={() => setEmailingContactId(null)}
+                    className="rounded border border-[var(--border-color)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* LinkedIn message composer — only shown when sender is already
+                connected with the recipient (server gate also enforces this) */}
+            {linkedinMessagingContactId === contact.id && (
+              <div className="rounded-lg border border-[var(--violet-border)]/40 bg-[var(--violet-bg)] p-3 space-y-2">
+                <p className="text-[10px] text-[var(--text-tertiary)]">
+                  Message LinkedIn à : {displayName(contact)}
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={linkedinMessageContext}
+                    onChange={(e) => setLinkedinMessageContext(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && generateLinkedInMessageBody(contact)}
+                    placeholder="Contexte — facultatif (ex: on s'est croisé à...)"
+                    className="flex-1 rounded border border-[var(--border-color)] bg-[var(--bg-input)] px-2 py-1 text-[10px] text-[var(--text-primary)] placeholder-[var(--text-tertiary)] outline-none focus:border-[var(--focus-border)] transition"
+                  />
+                  <input
+                    value={linkedinMessageObjective}
+                    onChange={(e) => setLinkedinMessageObjective(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && generateLinkedInMessageBody(contact)}
+                    placeholder="Objectif — facultatif (ex: appel 15 min)"
+                    className="flex-1 rounded border border-[var(--border-color)] bg-[var(--bg-input)] px-2 py-1 text-[10px] text-[var(--text-primary)] placeholder-[var(--text-tertiary)] outline-none focus:border-[var(--focus-border)] transition"
+                  />
+                  <button
+                    onClick={() => generateLinkedInMessageBody(contact)}
+                    disabled={generatingLinkedinMessage}
+                    className="text-[10px] text-[var(--accent-text)] hover:text-[var(--accent-text)] transition flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    {generatingLinkedinMessage ? (
+                      <>
+                        <Spinner /> Génération...
+                      </>
+                    ) : (
+                      '✦ Générer avec Claude'
+                    )}
+                  </button>
+                </div>
+                <textarea
+                  value={linkedinMessageBody}
+                  onChange={(e) => setLinkedinMessageBody(e.target.value)}
+                  rows={4}
+                  placeholder="Votre message LinkedIn ou cliquez sur Générer..."
+                  className="w-full rounded border border-[var(--border-color)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--focus-border)] resize-none"
+                />
+                <p className="text-[9px] text-[var(--text-tertiary)]">
+                  Envoyé via ton compte LinkedIn — compte dans tes quotas LinkedIn quotidiens.
+                </p>
+                <div className="flex gap-1.5">
+                  <button
+                    onClick={sendLinkedInMessageToContact}
+                    disabled={sendingLinkedinMessage || !linkedinMessageBody.trim()}
+                    className="rounded bg-violet-600 px-3 py-1 text-xs text-white hover:bg-violet-500 disabled:opacity-50 transition"
+                  >
+                    {sendingLinkedinMessage ? 'Envoi...' : 'Envoyer'}
+                  </button>
+                  <button
+                    onClick={() => setLinkedinMessagingContactId(null)}
                     className="rounded border border-[var(--border-color)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
                   >
                     Annuler

@@ -321,6 +321,13 @@ model Contact {
   linkedin_search_status String? @default("pending")
   // pending | searching | found | not_found
 
+  // Snapshot of the sender's LinkedIn relationship with this contact. Refreshed
+  // lazily (TTL of a few days) by `refreshConnectionStatus` to avoid hitting
+  // LinkedIn on every contact-card load. `pending` means an invite was sent
+  // but not yet accepted.
+  linkedin_connection_status     String?   // connected | pending | not_connected
+  linkedin_connection_checked_at DateTime?
+
   lead               Lead               @relation(fields: [lead_id], references: [id], onDelete: Cascade)
   workspace          Workspace          @relation(fields: [workspace_id], references: [id])
   primary_for_leads  Lead[]             @relation("PrimaryContact")

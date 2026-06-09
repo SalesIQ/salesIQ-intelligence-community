@@ -4,8 +4,8 @@ import {
   HOURLY_LINKEDIN_CAP,
   sendLinkedInInvite,
   sendLinkedInMessage,
-  checkConnectionAccepted,
 } from '@/lib/unipile'
+import { isContactConnected } from '@/lib/linkedin/connection'
 import { sendEmail } from '@/lib/email'
 import { subscribeToInboxNotifications } from '@/lib/microsoft-graph'
 import { logLeadActivity } from '@/lib/lead-activity'
@@ -55,6 +55,10 @@ async function getDueExecutions() {
           linkedin_url: true,
           company_name: true,
           lead_id: true,
+          // Used by isContactConnected to short-circuit Unipile when the
+          // cached relationship is fresh.
+          linkedin_connection_status: true,
+          linkedin_connection_checked_at: true,
         },
       },
     },
@@ -154,6 +158,27 @@ export async function computeWindowBatch(
       const isLinkedIn = ch === 'linkedin_invite' || ch === 'linkedin_message'
       const recent = exec.status === 'sending' || (exec.sent_at != null && exec.sent_at >= hourAgo)
       if (isLinkedIn && recent) hourlyUsed.set(key, (hourlyUsed.get(key) ?? 0) + 1)
+    }
+
+    // Ad-hoc per-contact LinkedIn sends count against the same caps so the
+    // cadence dispatcher can't issue a slot the ad-hoc path already consumed
+    // (and vice-versa). Source: `linkedin_action_log` rows with the ad-hoc
+    // action types emitted by the contact-card endpoints.
+    const adHocCounted = await tx.linkedInActionLog.findMany({
+      where: {
+        workspace_id: workspaceId,
+        action_type: { in: ['invite_ad_hoc', 'message_ad_hoc'] },
+        created_at: { gte: todayStart, lt: todayEnd },
+      },
+      select: { user_id: true, action_type: true, created_at: true },
+    })
+    for (const row of adHocCounted) {
+      const key = accountKey(row.user_id)
+      const d = dailyUsed.get(key) ?? { linkedin_invite: 0, linkedin_message: 0, email: 0 }
+      if (row.action_type === 'invite_ad_hoc') d.linkedin_invite++
+      else if (row.action_type === 'message_ad_hoc') d.linkedin_message++
+      dailyUsed.set(key, d)
+      if (row.created_at >= hourAgo) hourlyUsed.set(key, (hourlyUsed.get(key) ?? 0) + 1)
     }
 
     const dueExecutions = await tx.cadenceExecution.findMany({
@@ -261,6 +286,10 @@ async function fetchExecution(executionId: string) {
           linkedin_url: true,
           company_name: true,
           lead_id: true,
+          // Used by isContactConnected to short-circuit Unipile when the
+          // cached relationship is fresh.
+          linkedin_connection_status: true,
+          linkedin_connection_checked_at: true,
         },
       },
     },
@@ -340,7 +369,7 @@ export async function executeSingleSend(executionId: string): Promise<SendResult
       },
     })
     if (inviteExec && exec.contact.linkedin_url) {
-      const accepted = await checkConnectionAccepted(exec.contact.linkedin_url, senderUserId)
+      const accepted = await isContactConnected(exec.contact, senderUserId)
       if (!accepted) {
         return { success: false, skipped: true } // stays scheduled, retried next window
       }
@@ -380,10 +409,7 @@ export async function executeSingleSend(executionId: string): Promise<SendResult
       if (!exec.contact.linkedin_url) {
         error = 'LinkedIn URL manquante'
       } else {
-        const alreadyConnected = await checkConnectionAccepted(
-          exec.contact.linkedin_url,
-          senderUserId,
-        )
+        const alreadyConnected = await isContactConnected(exec.contact, senderUserId)
         if (alreadyConnected) {
           await prisma.cadenceExecution.update({
             where: { id: exec.id },

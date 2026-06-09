@@ -13,6 +13,10 @@ export default defineConfig({
     path: 'prisma/migrations',
   },
   datasource: {
-    url: process.env['DATABASE_URL']!,
+    // Schema operations (`prisma db push`, `prisma migrate`) require a direct
+    // unpooled connection — Supabase's transaction pooler on :6543 rejects DDL.
+    // Runtime queries go through `src/lib/prisma.ts` with `@prisma/adapter-pg`
+    // using `DATABASE_URL` (pooled), so this override only affects the CLI.
+    url: process.env['DIRECT_URL'] ?? process.env['DATABASE_URL']!,
   },
 })

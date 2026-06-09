@@ -171,6 +171,19 @@ async function handleRelationAccepted(payload: any) {
     console.log(
       `[webhook] LinkedIn invite accepted by ${payload.user_full_name || contact.full_name} (${contact.id})`,
     )
+
+    // Promote the cached connection status to `connected` so the contact card
+    // immediately offers the "Envoyer message" action without waiting for a
+    // manual refresh. Unipile polls LinkedIn at random intervals (up to ~8h)
+    // so this is the moment we know the relationship flipped.
+    await prisma.contact.update({
+      where: { id: contact.id },
+      data: {
+        linkedin_connection_status: 'connected',
+        linkedin_connection_checked_at: new Date(),
+      },
+    })
+
     // The cron-send will now see the connection is accepted and send pending messages
 
     if (contact.lead_id) {
